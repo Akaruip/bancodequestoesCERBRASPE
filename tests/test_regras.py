@@ -181,3 +181,110 @@ def test_texto_de_apoio(tmp_path):
     resolver_textos(con, 1)
     assert dict(con.execute("SELECT id, texto_id FROM questao").fetchall()) == {1: 1, 2: 1, 3: None}
     assert "mundo digital" in con.execute("SELECT texto_base FROM questao_fts WHERE questao_id=2").fetchone()[0]
+
+
+def test_vinculo_numero_de_atividade():
+    from cebraspe_bank.extract import _rotulos_divergem
+    g = "GABARITO DEFINITIVO - CONHECIMENTOS ESPECÍFICOS - ATIVIDADE 1"
+    assert _rotulos_divergem(g, "PROVA OBJETIVA - CONHECIMENTOS ESPECÍFICOS - ATIVIDADE 5")
+    assert not _rotulos_divergem(g, "PROVA OBJETIVA - CONHECIMENTOS ESPECÍFICOS - ATIVIDADE 1")
+    assert not _rotulos_divergem(g, "PROVA OBJETIVA - CONHECIMENTOS ESPECÍFICOS")
+    assert _rotulos_divergem("GABARITO - ÁREA 2", "CADERNO - ÁREA 3")
+
+
+def test_vinculo_qualificadores_numerados():
+    from cebraspe_bank.extract import _rotulos_comuns, _rotulos_divergem
+    p = "PROVA OBJETIVA – CONHECIMENTOS ESPECÍFICOS – ÊNFASE 1"
+    assert _rotulos_divergem("GABARITO DEFINITIVO – CONHECIMENTOS ESPECÍFICOS – ÊNFASE 12", p)
+    assert not _rotulos_divergem("GABARITO DEFINITIVO – CONHECIMENTOS ESPECÍFICOS – ÊNFASE 1", p)
+    assert _rotulos_divergem("GABARITO – DISCIPLINA 10", "PROVA – DISCIPLINA 1")
+    assert _rotulos_divergem("GABARITO – PERFIL II - TIPO 1", "PROVA – PERFIL I - TIPO 1")
+    assert _rotulos_divergem("GABARITO – PERFIL I - TIPO 2", "PROVA – PERFIL I - TIPO 1")
+    assert _rotulos_divergem("GABARITO - 1.ª PROVA OBJETIVA - CURSO DE FORMAÇÃO",
+                             "2.ª PROVA OBJETIVA - CURSO DE FORMAÇÃO")
+    assert _rotulos_divergem("GABARITO – CURSO DE FORMAÇÃO – 2ª TURMA (GESTANTE)",
+                             "PROVA OBJETIVA – CURSO DE FORMAÇÃO – 2ª TURMA")
+    assert not _rotulos_divergem("GABARITO DEFINITIVO - CURSO DE FORMAÇÃO - 18/9",
+                                 "PROVA OBJETIVA - CURSO DE FORMAÇÃO - 18/9/2022")
+    # gabarito da 2ª turma ganha do gabarito sem turma (o da 1ª) para a prova da 2ª turma
+    p2 = "PROVA OBJETIVA – CURSO DE FORMAÇÃO – 2ªTURMA"
+    assert _rotulos_comuns("GABARITO DEFINITIVO – CURSO DE FORMAÇÃO – 2ª TURMA", p2) == 1
+    assert _rotulos_comuns("GABARITO DEFINITIVO – CURSO DE FORMAÇÃO", p2) == 0
+
+
+def _caderno_ce(tmp_path, barra: bool):
+    """Página C/E em uma coluna: comando, itens 1-2, (fio separador), texto com 1ª linha recuada, itens 3-4."""
+    import pymupdf
+    pdf = pymupdf.open()
+    pg = pdf.new_page(width=595, height=842)
+    y = 80
+
+    def linha(x, t):
+        nonlocal y
+        pg.insert_text((x, y), t, fontsize=10)
+        y += 12
+
+    linha(28, "Acerca do processo legislativo, julgue os itens a seguir.")
+    for n, cont in ((1, "e continua na linha seguinte do item."), (2, "terminando o item dois com ponto final.")):
+        linha(28, f"{n} Primeira linha do item {n}, que")
+        linha(46, cont)
+    y += 10
+    if barra:
+        pg.draw_rect(pymupdf.Rect(27, y - 18.5, 560, y - 16.5), color=None, fill=(0.5, 0.5, 0.5))
+    linha(57, "O conceito de presidencialismo de coalizão, conforme")
+    linha(28, "formulado por Sérgio Abranches em 1988, descreve a singularidade")
+    linha(28, "do arranjo institucional brasileiro.")
+    linha(28, "Considerando as informações apresentadas, julgue os próximos itens.")
+    for n in (3, 4):
+        linha(28, f"{n} Primeira linha do item {n}, que")
+        linha(46, "termina aqui.")
+    for k in range(5):            # margem frequente da página
+        linha(28, f"Linha de preenchimento {k} do caderno.")
+    arq = tmp_path / f"p{int(barra)}.pdf"
+    pdf.save(arq)
+    return arq
+
+
+def test_fio_separador_abre_texto(tmp_path):
+    """1ª linha (recuada) do texto logo abaixo do fio não é anexada ao item anterior (CD_25_NS, item 130)."""
+    from cebraspe_bank.extract.pdf import ler
+    from cebraspe_bank.extract.prova import segmentar
+    d = ler(_caderno_ce(tmp_path, True))
+    assert [l.texto for l in d.linhas if l.barra] == ["O conceito de presidencialismo de coalizão, conforme"]
+    r = segmentar(d)
+    it = {i.numero: i for i in r.itens}
+    assert it[2].enunciado.endswith("ponto final.")
+    assert it[3].bloco.texto.startswith("O conceito de presidencialismo de coalizão, conforme formulado")
+    assert it[3].bloco.abre_grupo and not it[1].bloco.abre_grupo
+    assert it[1].bloco is not it[3].bloco
+
+
+def test_paragrafo_recuado_sem_fio(tmp_path):
+    """Sem fio (topo de página, depois de figura): o recuo de parágrafo seguido de linha na margem abre o texto."""
+    from cebraspe_bank.extract.pdf import ler
+    from cebraspe_bank.extract.prova import segmentar
+    d = ler(_caderno_ce(tmp_path, False))
+    assert not any(l.barra for l in d.linhas)
+    it = {i.numero: i for i in segmentar(d).itens}
+    assert it[2].enunciado.endswith("ponto final.")
+    assert it[3].bloco.texto.startswith("O conceito de presidencialismo")
+
+
+def test_comando_abaixo_do_fio_nao_herda_texto(tmp_path):
+    """'Com base no texto precedente' logo abaixo de um fio separador não puxa o texto do grupo anterior."""
+    from cebraspe_bank import db
+    from cebraspe_bank.extract import resolver_textos
+    con = db.conectar(tmp_path / "t.db")
+    con.execute("INSERT INTO concurso(id, slug) VALUES (1, 'X_23')")
+    con.execute("INSERT INTO documento(id, concurso_id, tipo, nome_arquivo, url) VALUES (1, 1, 'prova', 'a.pdf', 'u')")
+    con.execute("INSERT INTO prova(id, concurso_id, documento_id) VALUES (1, 1, 1)")
+    blocos = [(1, "texto", "Um texto longo sobre o mundo digital ...", 1),
+              (2, "comando", "Com base no texto precedente, julgue os itens.", 0),
+              (3, "comando", "Com base no texto precedente, julgue os itens.", 1)]
+    con.executemany("INSERT INTO texto_base(id, prova_id, tipo, conteudo, abre_grupo) VALUES (?, 1, ?, ?, ?)", blocos)
+    for qid in (1, 2, 3):
+        con.execute("INSERT INTO questao(id, prova_id, numero, tipo, texto_base_id, enunciado) VALUES (?, 1, ?, 'CE', ?, 'e')",
+                    (qid, qid, qid))
+        con.execute("INSERT INTO questao_fts(questao_id, enunciado, texto_base) VALUES (?, 'e', '')", (qid,))
+    resolver_textos(con, 1)
+    assert dict(con.execute("SELECT id, texto_id FROM questao").fetchall()) == {1: 1, 2: 1, 3: None}

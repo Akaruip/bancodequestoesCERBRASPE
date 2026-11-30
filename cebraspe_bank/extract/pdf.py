@@ -34,6 +34,7 @@ class Linha:
     tam0: float = 0.0          # tamanho do primeiro token
     fonte1: str = ""           # fonte do segundo token
     tam1: float = 0.0
+    barra: bool = False        # logo abaixo de um fio separador de grupo (novo texto/comando + itens)
 
     @property
     def palavras(self) -> list[str]:
@@ -154,6 +155,88 @@ def _palavras_pagina(page, ocr: bool):
         tp = page.get_textpage_ocr(language="por", dpi=300, full=True)
         return page.get_text("words", textpage=tp)
     return page.get_text("words")
+
+
+def _spans_sem_unicode(page) -> list:
+    """Spans curtos (1-3 caracteres) feitos só de códigos de controle: números de item numa fonte subconjunto sem
+    tabela Unicode (ex.: INSS 2015, '\\x02\\x0b' = '10'). get_text('words') os descarta."""
+    out = []
+    if not any(ord(c) < 32 and c != "\n" for c in page.get_text()):
+        return out
+    for b in page.get_text("rawdict")["blocks"]:
+        for ln in b.get("lines", []):
+            for s in ln["spans"]:
+                cs = "".join(c["c"] for c in s["chars"])
+                if 1 <= len(cs) <= 3 and all(ord(c) < 32 for c in cs):
+                    out.append((s["font"], cs, tuple(s["bbox"])))
+    return out
+
+
+def _decodifica_numeros(pdf) -> dict[int, list]:
+    """Palavras (por página) dos números em fonte sem Unicode. Cada código de glifo é sempre o mesmo dígito dentro da
+    fonte: o OCR de vários recortes (restrito a dígitos) vota a tabela código -> dígito, que então decodifica todos.
+    Assim um recorte mal lido ('17' -> '47') não estraga o número; span com código sem voto é descartado."""
+    spans = {pno: _spans_sem_unicode(pg) for pno, pg in enumerate(pdf)}
+    if not any(spans.values()):
+        return {}
+    # número de item abre a linha (nada à esquerda, texto à direita); símbolo de fórmula sem Unicode fica no meio da
+    # linha. Só vale a fonte cujos spans quase todos abrem a linha.
+    abre, total = collections.Counter(), collections.Counter()
+    for pno, ss in spans.items():
+        if not ss:
+            continue
+        ws = pdf[pno].get_text("words")
+        for font, cs, (x0, y0, x1, y1) in ss:
+            mesma = [w for w in ws if w[1] < y1 - 1 and w[3] > y0 + 1]
+            total[font] += 1
+            # à esquerda, só o que está colado (a outra coluna fica além do vão); à direita, o texto do item logo após
+            if not any(x0 - 8 < w[2] <= x0 + 1 for w in mesma) and any(x1 - 1 <= w[0] <= x1 + 30 for w in mesma):
+                abre[font] += 1
+    validas = {f for f in total if total[f] >= 5 and abre[f] >= 0.9 * total[f]}
+    spans = {pno: [s for s in ss if s[0] in validas] for pno, ss in spans.items()}
+    if not any(spans.values()):
+        return {}
+    votos: dict[tuple[str, str], collections.Counter] = collections.defaultdict(collections.Counter)
+    lidos = 0
+    for pno, ss in spans.items():
+        for font, cs, (x0, y0, x1, y1) in ss:
+            if lidos >= 60 or all(votos[(font, c)] and votos[(font, c)].most_common(1)[0][1] >= 3 for c in cs):
+                continue
+            dig = re.sub(r"\D", "", ocr_recorte(pdf[pno], pymupdf.Rect(x0 - 3, y0 - 3, x1 + 3, y1 + 3), "0123456789",
+                                                psm=7, dpi=600) or "")
+            lidos += 1
+            if len(dig) == len(cs):
+                for c, d in zip(cs, dig):
+                    votos[(font, c)][d] += 1
+    tabela = {}
+    for k, v in votos.items():
+        if not v:
+            continue
+        (d, n), total = v.most_common(1)[0], sum(v.values())
+        if n >= 2 and n >= 0.66 * total:
+            tabela[k] = d
+    # fonte de números: vários spans e tabela injetiva (dois códigos não viram o mesmo dígito); senão é outro símbolo
+    por_fonte = collections.Counter(f for ss in spans.values() for f, _, _ in ss)
+    for f in {f for f, _ in tabela}:
+        ds = [d for (g, _), d in tabela.items() if g == f]
+        if por_fonte[f] < 5 or len(ds) != len(set(ds)):
+            tabela = {k: d for k, d in tabela.items() if k[0] != f}
+    out: dict[int, list] = {}
+    valores: dict[str, list[int]] = collections.defaultdict(list)
+    for pno, ss in spans.items():
+        for font, cs, (x0, y0, x1, y1) in ss:
+            if all((font, c) in tabela for c in cs):
+                t = "".join(tabela[(font, c)] for c in cs)
+                valores[font].append(int(t))
+                out.setdefault(pno, []).append((font, (x0, y0, x1, y1, t, 9000, 0, 0)))
+    # números de item formam uma sequência (distintos e quase todos consecutivos); índices de fórmula não
+    seq = set()
+    for f, vs in valores.items():
+        u = sorted(set(vs))
+        consec = sum(1 for a, b in zip(u, u[1:]) if b - a == 1)
+        if len(u) >= 5 and len(u) >= 0.8 * len(vs) and consec >= 0.7 * (len(u) - 1):
+            seq.add(f)
+    return {pno: [w for f, w in ws if f in seq] for pno, ws in out.items() if any(f in seq for f, _ in ws)}
 
 
 def _agrupa_linhas(words, tol=3.0):
@@ -286,6 +369,67 @@ def _graficos(page) -> list[pymupdf.Rect]:
     return rects
 
 
+def _barras(page) -> list[pymupdf.Rect]:
+    """Fios horizontais (preenchidos ou traçados) com largura de coluna: separadores de grupo
+    ('texto/comando + itens'). Fios do cabeçalho/rodapé e fios dentro de tabelas/figuras ficam de fora."""
+    try:
+        desenhos = page.get_drawings()
+    except Exception:  # noqa: BLE001
+        return []
+    out: list[pymupdf.Rect] = []
+    for dr in desenhos:
+        r = pymupdf.Rect(dr["rect"])
+        if r.width < 150 or r.height > 3.6 or r.y0 < HEADER_Y - 2:
+            continue
+        cor = dr.get("fill") if dr.get("fill") is not None else dr.get("color")
+        if cor is None:
+            continue
+        out.append(r)          # inclui fios brancos: no topo da coluna o separador às vezes vem pintado de branco
+    if not out:
+        return out
+    try:   # tabelas e gráficos vetoriais: agrupamentos altos de desenhos
+        grupos = [pymupdf.Rect(g) for g in page.cluster_drawings()]
+    except Exception:  # noqa: BLE001
+        grupos = []
+    grupos = [g for g in grupos if g.height > 12 and g.width < 0.9 * page.rect.width]
+    return [r for r in out if not any(g.contains(r) for g in grupos)]
+
+
+def _marca_barras(page, segs: list[Linha]) -> None:
+    """Marca `barra` na primeira linha logo abaixo de cada fio separador, alinhada à esquerda com o fio (ou com o
+    recuo de parágrafo). O fio precisa começar na margem da coluna e cobrir quase toda a sua largura; fio com
+    texto ao lado (ex.: 'QUESTÃO 4 ______') e fios empilhados a poucos pontos (linhas de tabela) não contam."""
+    barras = _barras(page)
+    if not barras or not segs:
+        return
+    margem: dict[int, float] = {}
+    direita: dict[int, float] = {}
+    for col in {l.col for l in segs}:
+        xs = collections.Counter(round(l.x0) for l in segs if l.col == col)
+        freq = [x for x, n in xs.items() if n >= 2] or list(xs)
+        margem[col] = float(min(freq))
+        direita[col] = max(l.x1 for l in segs if l.col == col)
+
+    def empilhado(r) -> bool:
+        return any(o is not r and abs(o.x0 - r.x0) <= 3 and abs(o.x1 - r.x1) <= 3 and 6 <= abs(o.y0 - r.y0) <= 30
+                   for o in barras)
+
+    for r in barras:
+        if empilhado(r):
+            continue
+        if any(l.y0 < r.y0 - 0.5 and l.y1 > r.y1 + 0.5 and l.x1 > r.x0 and l.x0 < r.x1 for l in segs):
+            continue
+        abaixo = [l for l in segs if l.y0 >= r.y1 - 1.5 and l.x1 > r.x0 + 5 and l.x0 < r.x1 - 5]
+        if not abaixo:
+            continue
+        l = min(abaixo, key=lambda l: l.y0)
+        m, d = margem[l.col], direita[l.col]
+        if not (abs(r.x0 - m) <= 8 and (r.width >= 0.8 * (d - m) or r.width >= 0.42 * page.rect.width)):
+            continue
+        if l.y0 - r.y1 <= 16 and r.x0 - 6 <= l.x0 <= r.x0 + 60:
+            l.barra = True
+
+
 def ler(caminho: Path | str, forcar_ocr: bool = False, cabecalho_y: float = HEADER_Y,
         pular_capa_sem_texto: bool = True, colunas: bool = True) -> Documento:
     """colunas=False: lê a página inteira como uma coluna (tabelas de justificativa, padrões de resposta)."""
@@ -294,10 +438,11 @@ def ler(caminho: Path | str, forcar_ocr: bool = False, cabecalho_y: float = HEAD
     doc = Documento(caminho, n_paginas=pdf.page_count)
     tem_texto = [len(pg.get_text().strip()) >= MIN_CHARS_PAGINA for pg in pdf]
     div_doc = _divisor_documento([pg.get_text("words") for pg in pdf], pdf[0].rect.width) if pdf.page_count else None
+    numeros = _decodifica_numeros(pdf) if not forcar_ocr else {}
     for pno, page in enumerate(pdf):
         W = page.rect.width
         doc.largura = W
-        words = _palavras_pagina(page, False)
+        words = _palavras_pagina(page, False) + numeros.get(pno, [])
         ocr = forcar_ocr or sum(len(w[4]) for w in words) < MIN_CHARS_PAGINA
         if ocr and not forcar_ocr and pno == 0 and any(tem_texto[1:]) and pular_capa_sem_texto:
             doc.paginas_sem_texto.append(pno)   # capa sem texto: não vira conteúdo
@@ -367,6 +512,8 @@ def ler(caminho: Path | str, forcar_ocr: bool = False, cabecalho_y: float = HEAD
                 segs.append(Linha(pno, col, min(w[0] for w in ws), min(w[1] for w in ws), max(w[2] for w in ws),
                                   max(w[3] for w in ws), t, statistics.median(w[3] - w[1] for w in ws), origem,
                                   f0, s0, f1, s1))
+        if not ocr:
+            _marca_barras(page, segs)
         # ordem de leitura: faixas separadas por linhas de largura total; em cada faixa, esquerda e depois direita
         ordenado: list[Linha] = []
         faixa: list[Linha] = []

@@ -102,7 +102,8 @@ CREATE TABLE IF NOT EXISTS texto_base (
     faixa_fim INTEGER,
     conteudo  TEXT NOT NULL,
     imagens   TEXT,                      -- JSON: lista de caminhos relativos
-    pagina    INTEGER
+    pagina    INTEGER,
+    abre_grupo INTEGER                   -- 1: começa logo abaixo de um fio separador (grupo próprio de itens)
 );
 
 CREATE TABLE IF NOT EXISTS questao (
@@ -263,6 +264,8 @@ def _migra(con) -> None:
     if "questao" in existentes and "variante" in cols("questao") and "texto_id" not in cols("questao"):
         # coluna nova em tabela com dados: ALTER (o descarte de tabelas derivadas abaixo apagaria as questões)
         con.execute("ALTER TABLE questao ADD COLUMN texto_id INTEGER REFERENCES texto_base(id)")
+    if "texto_base" in existentes and "tipo" in cols("texto_base") and "abre_grupo" not in cols("texto_base"):
+        con.execute("ALTER TABLE texto_base ADD COLUMN abre_grupo INTEGER")
     if "questao" in existentes and "variante" in cols("questao"):
         for c in ("disciplina_fonte", "bloco", "disciplina_edital"):      # Fase 5
             if c not in cols("questao"):

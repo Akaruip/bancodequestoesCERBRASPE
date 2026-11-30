@@ -31,6 +31,10 @@ class Bloco:
         return junta(self.linhas)
 
     @property
+    def abre_grupo(self) -> bool:
+        return bool(self.linhas) and self.linhas[0].barra
+
+    @property
     def tipo(self) -> str:
         t = self.texto
         if self.faixa or len(t) > 450 or re.match(r"^Texto\b", t):
@@ -326,6 +330,29 @@ def segmentar(doc: Documento, modalidade: str | None = None, esperados: set[int]
     ultima_alt: str | None = None
     recentes: list[Bloco] = []
 
+    def eh_inicio(j: int) -> bool:
+        return cab_questao(linhas[j]) if formato_me else j in inicio_item
+
+    def abre_paragrafo(j: int) -> bool:
+        """1ª linha de um texto/comando sem fio separador acima (topo de página, depois de figura): recuo de
+        parágrafo maior que o recuo de continuação do item, a linha seguinte volta à margem (dentro de um item
+        as continuações ficam recuadas) e a linha anterior fecha a frase."""
+        l = linhas[j]
+        if j == 0 or j + 1 >= len(linhas) or atual is None:
+            return False
+        m = margens.get((l.pagina, l.col), l.x0)
+        cont = [x.x0 for x in atual.linhas[1:]] + [x.x0 for v in atual.alternativas.values() for x in v[1:]]
+        recuo_item = (max(cont) - m) if cont else 18.0
+        if l.x0 - m < max(24.0, recuo_item + 6):
+            return False
+        nx, ant = linhas[j + 1], linhas[j - 1]
+        if (nx.pagina, nx.col) != (l.pagina, l.col) or not -4 <= nx.y0 - l.y1 <= 8 or not na_margem(nx) or eh_inicio(j + 1):
+            return False
+        if formato_me and _ALT.match(nx.texto):
+            return False
+        t = l.texto.lstrip()
+        return bool(t) and (t[0].isupper() or t[0] in "“\"«‘'—–(") and ant.texto.rstrip()[-1:] in ".?!:)\"”»"
+
     def novo_bloco(l: Linha):
         nonlocal bloco
         bloco = Bloco(len(blocos) + 1, [l])
@@ -345,6 +372,12 @@ def segmentar(doc: Documento, modalidade: str | None = None, esperados: set[int]
             bloco = None
             recentes.clear()
             continue
+        if (l.barra or (atual is not None and abre_paragrafo(i))) and                 not (cab_questao(l) if formato_me else i in inicio_item) and (atual is not None or bloco is None):
+            # fio separador: começa um grupo novo (texto/comando + itens). A 1ª linha do texto (recuo de parágrafo)
+            # não é continuação do item anterior, e os itens do grupo só se ligam aos blocos do próprio grupo.
+            # Dentro de um bloco (fio de tabela no meio do texto), o fio é ignorado.
+            atual, estado, ultima_alt, bloco = None, None, None, None
+            recentes.clear()
         if formato_me:
             m = _QUESTAO.match(l.texto)
             if m and cab_questao(l):

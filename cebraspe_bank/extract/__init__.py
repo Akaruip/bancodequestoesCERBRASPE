@@ -19,7 +19,7 @@ log = logging.getLogger(__name__)
 
 TIPOS_PROVA = ("prova", "prova_com_gabarito_preliminar", "prova_com_gabarito_definitivo")
 TIPOS_GAB = ("gabarito_preliminar", "gabarito_definitivo")
-VERSAO_EXTRATOR = "13"
+VERSAO_EXTRATOR = "14"
 
 
 def _abs(p: str) -> Path:
@@ -210,11 +210,12 @@ def _processa_prova(con, doc, concurso) -> None:
     tb_ids: dict[int, int] = {}
     for b in res.blocos:
         cur = con.execute(
-            "INSERT INTO texto_base(prova_id, rotulo, tipo, faixa_ini, faixa_fim, conteudo, imagens, pagina) "
-            "VALUES (?,?,?,?,?,?,?,?)",
+            "INSERT INTO texto_base(prova_id, rotulo, tipo, faixa_ini, faixa_fim, conteudo, imagens, pagina, abre_grupo) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
             (prova_id, (re.match(r"^(Texto\s+\S+)", b.texto) or [None])[0], b.tipo,
              b.faixa[0] if b.faixa else None, b.faixa[1] if b.faixa else None, b.texto,
-             json.dumps(imgs.get(id(b))) if imgs.get(id(b)) else None, b.linhas[0].pagina + 1 if b.linhas else None))
+             json.dumps(imgs.get(id(b))) if imgs.get(id(b)) else None, b.linhas[0].pagina + 1 if b.linhas else None,
+             int(b.abre_grupo)))
         tb_ids[id(b)] = cur.lastrowid
     vistos = set()
     for it in res.itens:
@@ -385,6 +386,52 @@ def _num_cargos(t: str | None) -> set[int]:
     return out
 
 
+_NUM_ROTULO = re.compile(r"\b(ATIVIDADE|AREA|ESPECIALIDADE|ENFASE|DISCIPLINA|TIPO)\s+(\d{1,3})\b")
+_PERFIL = re.compile(r"\bPERFIL\s+([IVX]{1,4})\b")
+_ORDINAL = re.compile(r"(?<![\d/])(\d{1,2})\s*\.?\s*[AO]?\s*(TURMA|PROVA)\b")
+_DATA = re.compile(r"\b(\d{1,2})/(\d{1,2})(?:/\d{2,4})?\b")
+_MARCAS = ("GESTANTE", "SUB JUDICE")
+
+
+def _num_rotulos(t: str | None) -> dict[str, set]:
+    """Qualificadores numerados da descrição, que separam cadernos de mesma estrutura:
+    'ATIVIDADE 5' / 'ÊNFASE 12' / 'DISCIPLINA 3' / 'TIPO 2' / 'PERFIL III' / '2ª TURMA' / '1.ª PROVA' / '16/11/2022'."""
+    t = norm(t)
+    out: dict[str, set] = {}
+    for r, n in _NUM_ROTULO.findall(t):
+        out.setdefault(r, set()).add(int(n))
+    for n in _PERFIL.findall(t):
+        out.setdefault("PERFIL", set()).add(n)
+    for n, r in _ORDINAL.findall(t):
+        out.setdefault(r, set()).add(int(n))
+    for d, m in _DATA.findall(t):
+        out.setdefault("DATA", set()).add((int(d), int(m)))
+    return out
+
+
+def _rotulos_divergem(a: str | None, b: str | None) -> bool:
+    """'ATIVIDADE 1' x 'ATIVIDADE 5': mesmo rótulo numerado dos dois lados, sem número em comum."""
+    x, y = _num_rotulos(a), _num_rotulos(b)
+    if any((m in norm(a)) != (m in norm(b)) for m in _MARCAS):
+        return True                                    # turma "(GESTANTE)" x turma regular
+    return any(x[r].isdisjoint(y[r]) for r in x.keys() & y.keys())
+
+
+def _rotulos_comuns(a: str | None, b: str | None) -> int:
+    """Quantos qualificadores numerados coincidem ('2ª TURMA' dos dois lados): desempata gabarito da 2ª turma x
+    gabarito sem turma (o da 1ª)."""
+    x, y = _num_rotulos(a), _num_rotulos(b)
+    return sum(1 for r in x.keys() & y.keys() if x[r] & y[r])
+
+
+def _atualizado(g) -> bool:
+    return g["versao"] == "atualizado" or bool(re.search(r"\bATUALIZAD[OA]\b", norm(g["descricao"])))
+
+
+def _base_desc(t: str | None) -> str:
+    return re.sub(r"[^A-Z0-9]+", " ", re.sub(r"\bATUALIZAD[OA]\b", "", norm(t))).strip()
+
+
 def _niveis(t: str | None) -> set[str]:
     return set(re.findall(r"NIVEL (SUPERIOR|MEDIO|FUNDAMENTAL)", norm(t)))
 
@@ -505,6 +552,8 @@ def _compoe(con, p, grupos, respostas, nums, tipo_de, secao_de) -> list:
                              f"(mesmo código de arquivo {g['codigo_prova']}); vinculado pelo código",
                              p["concurso_id"], p["documento_id"])
         else:
+            if _rotulos_divergem(desc_g, desc_p):
+                continue                               # gabarito da "ATIVIDADE 1" x prova da "ATIVIDADE 5"
             cg = _num_cargos(desc_g)
             esp = _especificas(desc_g)
             nv = _niveis(desc_g)
@@ -547,16 +596,22 @@ def _compoe(con, p, grupos, respostas, nums, tipo_de, secao_de) -> list:
                         continue                       # o caderno usa textos de outro bloco (ex.: CG2 x CG1)
                     prio = 1.5
         sem_efeito = g["versao"] == "sem_efeito"
-        cands.append((prio, not sem_efeito, len(chaves), g, r, chaves))
-    cands.sort(key=lambda c: (c[0], c[1], c[2]), reverse=True)
+        cands.append((prio, _rotulos_comuns(desc_g, desc_p), not sem_efeito, _atualizado(g), len(chaves), g, r,
+                      chaves))
+    cands.sort(key=lambda c: c[:5], reverse=True)
+    cands = [(c[0], c[1], c[5], c[6], c[7], c[3]) for c in cands]
     escolhidos, cobertos, vetados = [], set(), set()
-    for i, (prio, _, _, g, r, chaves) in enumerate(cands):
+    for i, (prio, comuns, g, r, chaves, atual) in enumerate(cands):
         if i in vetados or chaves & cobertos:
             continue
-        rivais = [j for j, d in enumerate(cands) if j != i and j not in vetados and d[0] == prio
-                  and d[5] & chaves and any(d[4].get(k) != r.get(k) for k in d[5] & chaves)]
+        if atual:
+            # a versão "ATUALIZADO" substitui a original de mesma descrição
+            vetados.update(j for j, d in enumerate(cands) if j != i and not d[5]
+                           and _base_desc(d[2]["descricao"]) == _base_desc(g["descricao"]))
+        rivais = [j for j, d in enumerate(cands) if j != i and j not in vetados and d[0] == prio and d[1] == comuns
+                  and d[4] & chaves and any(d[3].get(k) != r.get(k) for k in d[4] & chaves)]
         if rivais:
-            nomes = sorted({cands[j][3]["descricao"] or "" for j in rivais} | {g["descricao"] or ""})
+            nomes = sorted({cands[j][2]["descricao"] or "" for j in rivais} | {g["descricao"] or ""})
             db.pendencia(con, "gabarito", "gabarito ambíguo para a prova (respostas diferentes): " +
                          " | ".join(n[:80] for n in nomes), p["concurso_id"], p["documento_id"])
             vetados.update(rivais + [i])
@@ -816,7 +871,7 @@ def resolver_textos(con, concurso_id: int) -> None:
     ('Julgue os itens ... do texto CB1A1') e o texto ficar no bloco anterior: segue o rótulo citado ('Texto CB1A1')
     ou, se o comando se refere a um texto ('do texto', 'texto precedente', 'o gráfico'), o texto logo antes."""
     for (pid,) in con.execute("SELECT id FROM prova WHERE concurso_id=?", (concurso_id,)).fetchall():
-        blocos = con.execute("SELECT id, tipo, rotulo, conteudo FROM texto_base WHERE prova_id=? ORDER BY id",
+        blocos = con.execute("SELECT id, tipo, rotulo, conteudo, abre_grupo FROM texto_base WHERE prova_id=? ORDER BY id",
                              (pid,)).fetchall()
         if not blocos:
             continue
@@ -838,9 +893,10 @@ def resolver_textos(con, concurso_id: int) -> None:
             if m:
                 rot = re.split(r"\s*(?:,|\bE\b)\s*", m.group(1))[0]
                 texto = por_rotulo.get(rot)
-            if texto is None and _CITA_TEXTO.search(t):
+            if texto is None and _CITA_TEXTO.search(t) and not b["abre_grupo"]:
                 # só o bloco imediatamente anterior, e só se for um texto "aberto": um texto que já termina com
-                # o comando de outras questões ("... julgue os itens a seguir.") é uma unidade fechada
+                # o comando de outras questões ("... julgue os itens a seguir.") é uma unidade fechada. Comando
+                # logo abaixo de um fio separador abre um grupo próprio: o texto do grupo anterior não é dele
                 k = pos[b["id"]]
                 ant = blocos[k - 1] if k > 0 else None
                 if ant is not None and ant["tipo"] == "texto" and not _TERMINA_COMANDO.search(norm(ant["conteudo"])[-250:]):
