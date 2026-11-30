@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from .pdf import Documento, Linha
 
 _SECAO = re.compile(r"^-{2,}\s*(.+?)\s*(?:-{2,}|[–—])$")
-_QUESTAO = re.compile(r"^QUEST[ÃA]O\s+(?:[^\d\s]{1,2}\s+)?(\d{1,3})\b\s*(.*)$", re.I)
+_QUESTAO = re.compile(r"^Q?QUEST[ÃA]O\s*(?:[^\d\s]{1,2}\s+)?(\d{1,3})\b\s*(.*)$", re.I)   # OCR: "QuesTÃO26", "QquesTÃO 27"
 _ALT = re.compile(r"^([A-E])\s+(\S.*)$")
 _FAIXA = re.compile(r"(?:itens|quest[õo]es)\s+(?:de\s+)?(\d{1,3})\s+(?:a|e)\s+(\d{1,3})", re.I)
 _JUST = re.compile(r"^\|\|JUSTIFICATIVAS?\|\|")
@@ -593,7 +593,13 @@ def _cadeia(nums: list[tuple[int, int, str]], esperados: set[int] | None, salto_
             ) -> list[tuple[int, int, str]]:
     """Maior sequência crescente em ordem de leitura com saltos de 1 a `salto_max` (itens não detectados)."""
     if esperados:
-        nums = [x for x in nums if x[1] in esperados] or nums
+        filtrados = [x for x in nums if x[1] in esperados]
+        if filtrados:
+            c = _cadeia(filtrados, None, salto_max)
+            # o gabarito pode faltar itens (ex.: 56-60 fora da tabela lida): se a cadeia sem filtro contém toda a
+            # cadeia filtrada (mesmas linhas) e vai além, os números extras são itens de verdade
+            livre = _cadeia(nums, None, salto_max)
+            return livre if len(livre) > len(c) and set(c) <= set(livre) else c
     n = len(nums)
     if not n:
         return []

@@ -386,6 +386,12 @@ def _num_cargos(t: str | None) -> set[int]:
     return out
 
 
+def _cargos_exceto(t: str | None) -> set[int]:
+    """'PARA TODOS OS CARGOS, EXCETO CARGO 4' / 'EXCETO OS CARGOS 4 E 5' -> {4} / {4, 5}."""
+    m = re.search(r"EXCETO\s+(?:OS?\s+)?(?:CARGOS?|EMPREGOS?)\s+((?:\d+\s*(?:,|E)\s*)*\d+)", norm(t))
+    return {int(x) for x in re.findall(r"\d+", m.group(1))} if m else set()
+
+
 _NUM_ROTULO = re.compile(r"\b(ATIVIDADE|AREA|ESPECIALIDADE|ENFASE|DISCIPLINA|TIPO)\s+(\d{1,3})\b")
 _PERFIL = re.compile(r"\bPERFIL\s+([IVX]{1,4})\b")
 _ORDINAL = re.compile(r"(?<![\d/])(\d{1,2})\s*\.?\s*[AO]?\s*(TURMA|PROVA)\b")
@@ -530,6 +536,10 @@ def _compoe(con, p, grupos, respostas, nums, tipo_de, secao_de) -> list:
         # lista de alterações da mesma versão vale para a prova toda, mesmo sem nenhum item alterado nela
         if mesma_versao and g["origem"] == "alteracoes":
             cobre_prova = True
+        # mesmo código de caderno e todo item segmentado da prova existe no gabarito: a prova saiu incompleta
+        # (página escaneada, item não reconhecido), mas o gabarito é o dela
+        if chaves and chaves == nums and p["codigo_prova"] and g["codigo_prova"] and                 p["codigo_prova"].replace("_", "").upper() == g["codigo_prova"].replace("_", "").upper():
+            cobre_prova = True
         if (not chaves and not cobre_prova) or (len(chaves) < 0.9 * len(r) and not cobre_prova):
             continue                                   # itens do gabarito não existem nesta prova
         # tipo de resposta compatível com o tipo das questões
@@ -555,18 +565,26 @@ def _compoe(con, p, grupos, respostas, nums, tipo_de, secao_de) -> list:
             if _rotulos_divergem(desc_g, desc_p):
                 continue                               # gabarito da "ATIVIDADE 1" x prova da "ATIVIDADE 5"
             cg = _num_cargos(desc_g)
+            excl = _cargos_exceto(desc_g)
+            if excl and cargos_p and cargos_p & excl:
+                continue                               # "para todos os cargos, exceto cargo 4" x prova do cargo 4
             esp = _especificas(desc_g)
             nv = _niveis(desc_g)
             if nv and niveis_p and not (nv & niveis_p):
                 continue
-            if not _secao_compativel(desc_g, [secao_de.get(k, "") for k in chaves]):
-                continue                               # ex.: gabarito de especializados (P3) x itens de básicos (P1)
+            if not _secao_compativel(desc_g, [secao_de.get(k, "") for k in chaves]) and not (esp and esp <= toks_p):
+                # ex.: gabarito de especializados (P3) x itens de básicos (P1). Se o gabarito nomeia a área da prova
+                # ("CONHECIMENTOS BÁSICOS - ENFERMAGEM" com os itens 41-100 de específicos), o título é que está errado
+                continue
             if bool(_CURSO.search(norm(desc_g))) != bool(_CURSO.search(norm(desc_p))):
                 continue                               # curso de formação é outra prova, mesmo com o mesmo cargo
             if cg:
                 if not cargos_p or not cargos_p <= cg:
                     continue
                 prio = 2
+            elif excl and cargos_p:
+                # "todos os cargos, exceto o 4": vale para este, mas a lista explícita ("cargos 13 e 14") ganha dela
+                prio = 1.8
             elif esp:
                 if not esp <= toks_p:
                     continue
@@ -591,7 +609,8 @@ def _compoe(con, p, grupos, respostas, nums, tipo_de, secao_de) -> list:
                     continue
                 prio = 1
                 bloco_g = re.search(r"(C[BG]\d{1,2})(?:_\d{2})?$", (g["codigo_prova"] or "").upper())
-                if blocos_p and bloco_g:
+                # só compara rótulos da mesma família: textos "CB1A1" (básicos) nada dizem do gabarito CG1 (complementares)
+                if bloco_g and any(b[:2] == bloco_g.group(1)[:2] for b in blocos_p):
                     if bloco_g.group(1) not in blocos_p:
                         continue                       # o caderno usa textos de outro bloco (ex.: CG2 x CG1)
                     prio = 1.5
@@ -610,6 +629,12 @@ def _compoe(con, p, grupos, respostas, nums, tipo_de, secao_de) -> list:
                            and _base_desc(d[2]["descricao"]) == _base_desc(g["descricao"]))
         rivais = [j for j, d in enumerate(cands) if j != i and j not in vetados and d[0] == prio and d[1] == comuns
                   and d[4] & chaves and any(d[3].get(k) != r.get(k) for k in d[4] & chaves)]
+        # rival que cobre só parte dos itens deste (complementares 91-120 de nível superior x 81-120 de nível médio,
+        # prova com 81-120) não empata: o gabarito que cobre o bloco inteiro da prova é o dela
+        menores = [j for j in rivais if cands[j][4] < chaves]
+        if menores and len(menores) == len(rivais):
+            vetados.update(menores)
+            rivais = []
         if rivais:
             nomes = sorted({cands[j][2]["descricao"] or "" for j in rivais} | {g["descricao"] or ""})
             db.pendencia(con, "gabarito", "gabarito ambíguo para a prova (respostas diferentes): " +

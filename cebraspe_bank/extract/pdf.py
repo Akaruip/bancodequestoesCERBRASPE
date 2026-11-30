@@ -444,8 +444,10 @@ def ler(caminho: Path | str, forcar_ocr: bool = False, cabecalho_y: float = HEAD
         doc.largura = W
         words = _palavras_pagina(page, False) + numeros.get(pno, [])
         ocr = forcar_ocr or sum(len(w[4]) for w in words) < MIN_CHARS_PAGINA
-        if ocr and not forcar_ocr and pno == 0 and any(tem_texto[1:]) and pular_capa_sem_texto:
-            doc.paginas_sem_texto.append(pno)   # capa sem texto: não vira conteúdo
+        if ocr and not forcar_ocr and pno == 0 and len(tem_texto) > 1 and tem_texto[1] and pular_capa_sem_texto:
+            # capa sem texto seguida de página com texto: não vira conteúdo. Se a 2ª página também é imagem, o
+            # início do caderno é escaneado (a 1ª página pode ter itens): faz OCR e só pula se for capa de instruções
+            doc.paginas_sem_texto.append(pno)
             continue
         if ocr:
             try:

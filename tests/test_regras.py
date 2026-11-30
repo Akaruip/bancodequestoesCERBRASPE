@@ -212,6 +212,31 @@ def test_vinculo_qualificadores_numerados():
     assert _rotulos_comuns("GABARITO DEFINITIVO – CURSO DE FORMAÇÃO", p2) == 0
 
 
+def test_cargos_exceto():
+    from cebraspe_bank.extract import _cargos_exceto
+    assert _cargos_exceto("CONHECIMENTOS BÁSICOS PARA TODOS OS CARGOS, EXCETO CARGO 4") == {4}
+    assert _cargos_exceto("para todos os cargos, exceto os cargos 4 e 5") == {4, 5}
+    assert _cargos_exceto("CONHECIMENTOS BÁSICOS PARA O CARGO 4") == set()
+
+
+def test_cadeia_gabarito_incompleto():
+    from cebraspe_bank.extract.prova import _cadeia
+    # itens 41-70 na prova; o gabarito lido não tem 56-60: a cadeia não pode parar em 55 nem pular para 61
+    nums = [(i, n, str(n)) for i, n in enumerate(range(41, 71))]
+    esperados = set(range(41, 71)) - set(range(56, 61))
+    assert [n for _, n, _ in _cadeia(nums, esperados)] == list(range(41, 71))
+    # número de linha de texto fora da sequência continua descartado pelo filtro
+    ruido = [(0, 7, "7")] + [(i + 1, n, str(n)) for i, n in enumerate(range(1, 11))]
+    assert [n for _, n, _ in _cadeia(ruido, set(range(1, 11)))] == list(range(1, 11))
+
+
+def test_cabecalho_questao_ocr():
+    from cebraspe_bank.extract.prova import _QUESTAO
+    assert _QUESTAO.match("QuesTÃO26 26").group(1) == "26"
+    assert _QUESTAO.match("QquesTÃO 27").group(1) == "27"
+    assert _QUESTAO.match("QUESTÃO 22").group(1) == "22"
+
+
 def _caderno_ce(tmp_path, barra: bool):
     """Página C/E em uma coluna: comando, itens 1-2, (fio separador), texto com 1ª linha recuada, itens 3-4."""
     import pymupdf
