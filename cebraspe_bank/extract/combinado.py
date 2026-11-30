@@ -57,6 +57,8 @@ def segmentar_codigo(doc: Documento) -> tuple[ResultadoProva, dict[int, str]]:
             bloco = None
             recentes = []
             continue
+        if l.barra and atual is not None:
+            atual, bloco = None, None             # fio separador: 1ª linha do próximo texto/comando
         sm = re.match(r"^-{2,}\s*(.+?)\s*-{2,}$", l.texto)
         if sm:
             secao = sm.group(1)

@@ -130,7 +130,7 @@ A fonte usada fica em `ano_fonte`; `ano_edital` e `ano_aplicacao` ficam separado
 | `concurso` | slug, órgão, nome, anos (e fontes), status, período de inscrição |
 | `documento` | cada arquivo listado: tipo, modalidade, cargo, caderno, código da prova, URL, arquivo local, SHA-256 |
 | `prova` / `prova_cargo` | um caderno de prova; um caderno de conhecimentos básicos serve a vários cargos (N:N) |
-| `texto_base` | textos e comandos compartilhados, com faixa de itens quando informada ("itens de 1 a 9") |
+| `texto_base` | textos e comandos compartilhados, com faixa de itens quando informada ("itens de 1 a 9"); `abre_grupo` = 1 quando o bloco começa logo abaixo do fio horizontal que o caderno usa para separar grupos "texto/comando + itens" (os itens do grupo só se ligam aos blocos do próprio grupo) |
 | `questao` | número, `variante` (opção de língua estrangeira: `LÍNGUA INGLESA` etc.; vazio = item comum), tipo (`CE`/`ME`/`DISC`), enunciado, alternativas (JSON), `texto_base_id` (bloco imediatamente anterior: texto ou comando), `texto_id` (texto de apoio: o próprio bloco quando é texto, ou o texto citado pelo comando, ex. "do texto CB1A1"), seção, `bloco`, `assunto`, `disciplina` e `disciplina_fonte` (Fase 5), imagens, página, `origem_texto` |
 | `gabarito` | preliminar, definitivo, anulada, alterada, justificativa, padrão de resposta e documentos de origem |
 | `gabarito_bruto` / `gabarito_grupo` | respostas lidas de cada PDF de gabarito (por variante de língua, pela cor da célula e a legenda), antes do vínculo (reprocessável) |
